@@ -173,6 +173,16 @@ const MAX_VERIFY_ATTEMPTS = 3;  // 🔢 最多尝试3次（防止脚本穷举6�
 const BLOCK_COOLDOWN_MS = 2 * 60 * 1000;  // ⏱️ 答错3次后的冷却时间：2 分钟（冷却结束后可重新验证）
 const VERIFICATION_TTL = 300;  // ⏱️ 验证码过期时间：5分钟（300秒）
 const VERIFIED_TTL = 259200;  // ⏱️ 验证成功有效期：3天（259200秒）
+const SPAM_KEYWORDS_MAP_KEY = 'config-spam-keywords';
+const DEFAULT_SPAM_KEYWORDS = [
+  '@kuai',
+  '快搜百万',
+  '拉新盛典',
+  '购买广告',
+  '锁定低价',
+  '退订广告',
+  '5折优惠券'
+];
 
 /**
  * 处理请求的主入口
@@ -346,6 +356,22 @@ class Database {
     ).bind(key, value, Date.now()).run();
   }
 
+  // 自定义广告屏蔽词操作（复用 message_mappings 表，无需额外建表即可兼容已部署环境）
+  async getCustomSpamKeywords() {
+    const raw = await this.getMessageMap(SPAM_KEYWORDS_MAP_KEY);
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async setCustomSpamKeywords(keywords) {
+    await this.setMessageMap(SPAM_KEYWORDS_MAP_KEY, JSON.stringify(keywords));
+  }
+
   // 消息时间戳操作
   async getLastMessageTime(userId) {
     const result = await this.d1.prepare(
@@ -466,6 +492,9 @@ function ensureBotCommands() {
       { command: 'start', description: '开始使用 / 状态检查' },
       { command: 'info', description: '查询访客状态与 UID (可带 UID)' },
       { command: 'unverify', description: '重置访客验证状态 (可带 UID)' },
+      { command: 'addspam', description: '添加广告屏蔽词' },
+      { command: 'delspam', description: '删除自定义广告屏蔽词' },
+      { command: 'listspam', description: '查看所有广告屏蔽词' },
       { command: 'block', description: '屏蔽用户 (可带 UID)' },
       { command: 'unblock', description: '解除屏蔽 (可带 UID)' },
       { command: 'checkblock', description: '查询屏蔽状态 (可带 UID)' },
@@ -511,14 +540,14 @@ async function onMessage(message) {
   const chatId = message.chat.id.toString();
   const text = message.text || '';
 
-  // /start 命令
-  if (text === '/start') {
+  // /start 命令（兼容带参数启动链接）
+  if (text === '/start' || text.startsWith('/start ')) {
     ensureBotCommands();
 
     if (chatId === ADMIN_UID) {
       return sendMessage({
         chat_id: chatId,
-        text: '<b>👑 管理员你好！</b>机器人运行正常。\n\n你可以直接<b>回复</b>转发来的访客消息进行对话，或使用输入框左侧 <code>/</code> 菜单管理白名单与屏蔽列表。',
+        text: '<b>👑 管理员你好！</b>机器人运行正常。\n\n你可以直接<b>回复</b>转发来的访客消息进行对话，或使用输入框左侧 <code>/</code> 菜单管理白名单、屏蔽列表与广告屏蔽词。',
         parse_mode: 'HTML'
       });
     }
@@ -540,7 +569,7 @@ async function onMessage(message) {
     // 未验证用户：展示验证引导
     return sendMessage({
       chat_id: chatId,
-      text: '<b>👋 你好，欢迎来访！</b>\n\n为过滤广告机器人，请先完成一道简单的验证题，通过后你的消息就会直接转达给我。\n\n<i>直接发送任意消息即可开始验证～</i>',
+      text: '<b>👋 你好，欢迎来访！</b>\n\n为过滤广告机器人，请先完成一道简单的验证题，通过后你的消息就会直接转达给我。\n\n<i>请发送你的问题或来意以开始验证～</i>',
       parse_mode: 'HTML'
     });
   }
@@ -557,6 +586,19 @@ async function onMessage(message) {
     // ✅ 重置访客验证状态（使其下次发消息重新触发验证）
     if (/^\/unverify(?:\s+(\d+))?$/.test(text)) {
       return handleUnverify(message);
+    }
+
+    // ✅ 广告屏蔽词管理
+    if (/^\/addspam(?:\s+(.+))?$/s.test(text)) {
+      return handleAddSpamKeyword(message);
+    }
+
+    if (/^\/delspam(?:\s+(.+))?$/s.test(text)) {
+      return handleRemoveSpamKeyword(message);
+    }
+
+    if (/^\/listspam$/.test(text)) {
+      return handleListSpamKeywords();
     }
 
     // ✅ 添加到白名单
@@ -600,6 +642,9 @@ async function onMessage(message) {
         text: '使用方法，回复转发的消息，并发送回复消息，或指令:\n' +
               '/info [UID] - 查询访客状态与 UID\n' +
               '/unverify [UID] - 重置访客验证状态\n' +
+              '/addspam <关键词> - 添加广告屏蔽词\n' +
+              '/delspam <关键词> - 删除自定义屏蔽词\n' +
+              '/listspam - 查看所有广告屏蔽词\n' +
               '/block [UID] - 屏蔽用户\n' +
               '/unblock [UID] - 解除屏蔽\n' +
               '/checkblock [UID] - 检查屏蔽状态\n' +
@@ -734,6 +779,141 @@ async function handleUnverify(message) {
     chat_id: ADMIN_UID,
     text: reply
   });
+}
+
+/**
+ * 添加自定义广告屏蔽词
+ */
+async function handleAddSpamKeyword(message) {
+  const match = (message.text || '').match(/^\/addspam\s+(.+)$/s);
+  const keyword = match ? match[1].trim() : '';
+
+  if (!keyword) {
+    return sendMessage({
+      chat_id: ADMIN_UID,
+      text: '❌ 用法: /addspam <关键词>\n例如: /addspam 优惠券'
+    });
+  }
+
+  const normalized = keyword.toLowerCase();
+  const isBuiltIn = DEFAULT_SPAM_KEYWORDS.some(k => k.toLowerCase() === normalized);
+  if (isBuiltIn) {
+    return sendMessage({
+      chat_id: ADMIN_UID,
+      text: `ℹ️ "${keyword}" 已在内置默认规则中`
+    });
+  }
+
+  const customKeywords = await db.getCustomSpamKeywords();
+  if (customKeywords.some(k => k.toLowerCase() === normalized)) {
+    return sendMessage({
+      chat_id: ADMIN_UID,
+      text: `ℹ️ 自定义屏蔽词 "${keyword}" 已存在`
+    });
+  }
+
+  customKeywords.push(keyword);
+  await db.setCustomSpamKeywords(customKeywords);
+
+  return sendMessage({
+    chat_id: ADMIN_UID,
+    text: `✅ 已添加广告屏蔽词: ${keyword}\n之后含该词或隐藏链接的消息将被静默拦截并自动拉黑发送者`
+  });
+}
+
+/**
+ * 删除自定义广告屏蔽词
+ */
+async function handleRemoveSpamKeyword(message) {
+  const match = (message.text || '').match(/^\/delspam\s+(.+)$/s);
+  const keyword = match ? match[1].trim() : '';
+
+  if (!keyword) {
+    return sendMessage({
+      chat_id: ADMIN_UID,
+      text: '❌ 用法: /delspam <关键词>'
+    });
+  }
+
+  const normalized = keyword.toLowerCase();
+  const customKeywords = await db.getCustomSpamKeywords();
+  const nextKeywords = customKeywords.filter(k => k.toLowerCase() !== normalized);
+
+  if (nextKeywords.length === customKeywords.length) {
+    const isBuiltIn = DEFAULT_SPAM_KEYWORDS.some(k => k.toLowerCase() === normalized);
+    return sendMessage({
+      chat_id: ADMIN_UID,
+      text: isBuiltIn
+        ? `ℹ️ "${keyword}" 属于代码内置默认规则，无法通过命令删除`
+        : `❌ 未找到自定义屏蔽词: ${keyword}`
+    });
+  }
+
+  await db.setCustomSpamKeywords(nextKeywords);
+  return sendMessage({
+    chat_id: ADMIN_UID,
+    text: `✅ 已移除自定义广告屏蔽词: ${keyword}`
+  });
+}
+
+/**
+ * 列出所有广告屏蔽词
+ */
+async function handleListSpamKeywords() {
+  const customKeywords = await db.getCustomSpamKeywords();
+  const builtInText = DEFAULT_SPAM_KEYWORDS.join('、');
+  const customText = customKeywords.length > 0 ? customKeywords.join('\n') : '（暂无自定义词，可用 /addspam 添加）';
+
+  return sendMessage({
+    chat_id: ADMIN_UID,
+    text: `🛡️ <b>广告屏蔽词列表</b>\n\n<b>内置默认规则：</b>\n${builtInText}\n\n<b>自定义屏蔽词 (${customKeywords.length} 个)：</b>\n${customText}`,
+    parse_mode: 'HTML'
+  });
+}
+
+/**
+ * 提取消息中的可见文本、配文及隐藏链接文本，用于广告特征检测
+ */
+function extractMessageSearchText(message) {
+  const parts = [];
+  if (message.text) parts.push(message.text);
+  if (message.caption) parts.push(message.caption);
+
+  const allEntities = [
+    ...(message.entities || []),
+    ...(message.caption_entities || [])
+  ];
+  for (const entity of allEntities) {
+    if (entity.url) parts.push(entity.url);
+  }
+
+  const rows = message.reply_markup?.inline_keyboard || [];
+  for (const row of rows) {
+    for (const btn of row) {
+      if (btn.text) parts.push(btn.text);
+      if (btn.url) parts.push(btn.url);
+    }
+  }
+
+  return parts.join('\n').toLowerCase();
+}
+
+/**
+ * 检查消息是否命中广告屏蔽词
+ */
+async function matchSpamKeyword(message) {
+  const content = extractMessageSearchText(message);
+  if (!content) return null;
+
+  const customKeywords = await db.getCustomSpamKeywords();
+  const allKeywords = [...DEFAULT_SPAM_KEYWORDS, ...customKeywords];
+  for (const kw of allKeywords) {
+    const normalized = String(kw).trim().toLowerCase();
+    if (normalized && content.includes(normalized)) {
+      return kw;
+    }
+  }
+  return null;
 }
 
 /**
@@ -961,6 +1141,18 @@ async function handleGuestMessage(message) {
       return;
     }
 
+    // 广告关键词/隐藏链接拦截：命中后直接静默丢弃并自动永久拉黑该账号，不打扰管理员
+    const hitSpamKeyword = await matchSpamKeyword(message);
+    if (hitSpamKeyword) {
+      console.log(`已自动拦截并屏蔽广告账号 ${chatId}, 命中关键词: ${hitSpamKeyword}`);
+      await Promise.all([
+        db.blockUser(chatId),
+        db.deleteVerification(chatId),
+        db.deleteCooldown(chatId)
+      ]);
+      return;
+    }
+
     // 检查是否处于验证冷却期（答错3次后 2 分钟内）
     const cooldownRemaining = await db.getCooldownRemaining(chatId);
     if (cooldownRemaining > 0) {
@@ -977,6 +1169,13 @@ async function handleGuestMessage(message) {
       const verState = await db.getVerificationState(chatId);
 
       if (!verState) {
+        // 拦截机械照抄旧引导语的脚本：不直接放行出题
+        if ((message.text || '').trim() === '任意消息') {
+          return sendMessage({
+            chat_id: chatId,
+            text: '⚠️ 请发送你想联系我的具体问题或来意，不要直接回复“任意消息”～'
+          });
+        }
         return sendVerification(chatId, 0, null, message.message_id);
       } else {
         return sendMessage({
