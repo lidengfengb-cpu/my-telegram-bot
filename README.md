@@ -95,14 +95,15 @@ let lan = env.lan;
 | 存储键 | 说明 |
 |------|------|
 | whitelist-{chatId} | 白名单标记 |
-| verify-{chatId} | 当前验证码答案 |
-| verify-attempts-{chatId} | 验证尝试次数 |
+| verify-{chatId} | 当前验证状态 JSON（含答案、尝试次数、题目消息 ID 等，5分钟过期） |
+| verify-attempts-{chatId} | 旧版尝试次数键（兼容过渡，新版已合并至 `verify-{chatId}`） |
 | verified-{chatId} | 验证成功标记（3天过期） |
-| isblocked-{chatId} | 屏蔽标记（管理员手动 /block，永久） |
+| isblocked-{chatId} | 屏蔽标记（管理员手动 /block 或命中广告/诈骗，永久） |
 | cooldown-{chatId} | 验证冷却期截止时间（答错3次后 2 分钟，过期自动失效） |
-| msg-map-{messageId} | 消息映射关系 |
+| msg-map-{messageId} | 消息映射关系（30天过期） |
 | lastmsg-{chatId} | 上次消息时间戳 |
 | whitelist-data | 白名单数据集合 |
+| spam-keywords | 自定义广告屏蔽词 JSON 列表 |
 
 
 ##### 💾 方案 B：D1 版本（worker-D1.js）
@@ -215,8 +216,8 @@ https://xxx.workers.dev/registerWebhook?token=你的BOT_SECRET
 
 **⚠️ 重要说明：**
 
-- ✅ 同一验证题有效期内，用户重复发消息不会覆盖已有的验证题，只会提示"⏳ 你已有一道未完成的验证题，请在最近的验证消息里选择答案作答～"
-- ✅ 答题尝试次数在验证码有效期内累计，超过3次后自动屏蔽
+- ✅ 同一验证题有效期内，用户重复发消息不会覆盖已有的验证题（15 秒内连续发送多图相册或连发消息不会重复刷屏提醒）
+- ✅ 答题尝试次数在验证码有效期内累计，超过3次后进入 2 分钟冷却期
 - ✅ 验证成功后，3天内的任何新消息都无需再验证
 
 ### 机器人创建者（管理员）
@@ -234,7 +235,7 @@ https://xxx.workers.dev/registerWebhook?token=你的BOT_SECRET
 #### 命令菜单（输入框左侧点 "/"）
 
 - **普通用户**：可直接点击发送 `/start`，无需手动输入。
-- **管理员（ADMIN_UID）**：额外显示全套管理命令菜单（`/block`、`/unblock`、`/checkblock`、白名单命令），点击即可调用。
+- **管理员（ADMIN_UID）**：额外显示全套管理命令菜单（`/info`、`/unverify`、`/addspam`、`/delspam`、`/listspam`、`/block`、`/unblock`、`/checkblock` 及白名单命令），点击即可调用。
 
 #### 管理命令
 
@@ -304,7 +305,11 @@ https://xxx.workers.dev/registerWebhook?token=你的BOT_SECRET
 | VERIFICATION_TTL | 300 | 秒 | 验证码过期时间 | 代码顶部 |
 | VERIFIED_TTL | 259200 | 秒 | 验证成功有效期 | 代码顶部 |
 | MAX_VERIFY_ATTEMPTS | 3 | 次数 | 最大验证尝试次数 | 代码顶部 |
-| NOTIFY_INTERVAL | 86400000 | 毫秒 | 通知间隔（24小时） | handleNotify() |
+| BLOCK_COOLDOWN_MS | 120000 | 毫秒 | 答错上限后的冷却时长（2 分钟） | 代码顶部 |
+| VERIFY_REMIND_COOLDOWN_MS | 15000 | 毫秒 | 待验证连续发消息的提醒节流（15 秒） | 代码顶部 |
+| FRAUD_CACHE_TTL | 600000 | 毫秒 | 诈骗名单缓存时长（10 分钟） | 代码顶部 |
+| MSG_MAP_TTL | 2592000 | 秒 | 消息映射过期时长（仅 KV 版，30 天） | 代码顶部 |
+| NOTIFY_INTERVAL | 86400000 | 毫秒 | 通知间隔（24小时） | 代码顶部 |
 
 ### 时间换算对照表
 
@@ -538,14 +543,7 @@ A: 支持文本、图片、视频、文件等 Telegram 支持的所有媒体类�
 
 **Q: 如何自定义欢迎消息？**
 
-A: 编辑代码中 `/start` 命令的 text 字段即可：
-```javascript
-if (message.text === '/start') {return sendMessage({
-    chat_id: message.chat.id,
-    text: '你的自定义欢迎消息内容' // ← 改这里
-});
-}
-```
+A: 找到 `onMessage()` 中处理 `/start` 命令的文案部分按需修改即可（代码中已区分管理员、已验证/白名单用户与新访客三种引导语）。
 
 ---
 
@@ -607,7 +605,19 @@ telegram-verify-bot/
 
 ## 🔄 版本迭代记录
 
-### v2.4（当前版本）
+### v2.5（当前版本）
+
+**📊 安全加固与细节优化：**
+
+- **管理员斜杠指令防误发保护** - 输错指令或参数格式错误（如 `/block @用户名`、`/info abc`）时直接拦截并报错提示，绝不再误当作普通回复转发给访客；同步兼容 `/cmd@bot` 命令后缀。
+- **黑名单闭环加固** - 永久屏蔽的用户发送 `/start` 同样静默忽略；`/block` 时同步清除其已有验证与通行记录，点击旧验证按钮时直接拦截，彻底堵死拉黑后仍能通过旧按钮激活的漏洞。
+- **防串题、秒消加载圈与防相册刷屏** - 记录当前验证消息 ID 防止翻点旧题按钮串题；答对或触发冷却时补全 `answerCallbackQuery` 秒消转圈；未验证状态下 15 秒内连发多图相册仅提醒一次。
+- **广告检测增强与 HTML 转义** - 提取广告特征时增加转发频道标题/用户名扫描，剔除零宽字符并支持防拆字匹配；`/listspam` 增加 HTML 转义，防止含 `&`、`<` 等特殊字符的关键词导致发送失败。
+- **性能与额度优化** - D1 版本将多次串行查库改为并行查询并按小概率自动清理过期验证表数据（保留历史回复映射与配置）；KV 版本合并验证临时键，写入消耗减半；优化 Telegram API 响应容错与文档同步。
+
+---
+
+### v2.4
 
 **📊 改进：**
 

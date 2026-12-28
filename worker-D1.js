@@ -173,6 +173,7 @@ const MAX_VERIFY_ATTEMPTS = 3;  // 🔢 最多尝试3次（防止脚本穷举6�
 const BLOCK_COOLDOWN_MS = 2 * 60 * 1000;  // ⏱️ 答错3次后的冷却时间：2 分钟（冷却结束后可重新验证）
 const VERIFICATION_TTL = 300;  // ⏱️ 验证码过期时间：5分钟（300秒）
 const VERIFIED_TTL = 259200;  // ⏱️ 验证成功有效期：3天（259200秒）
+const VERIFY_REMIND_COOLDOWN_MS = 15 * 1000;  // ⏱️ 未验证状态连续发消息（如相册）的提醒节流：15 秒
 const SPAM_KEYWORDS_MAP_KEY = 'config-spam-keywords';
 const DEFAULT_SPAM_KEYWORDS = [
   '@kuai',
@@ -255,16 +256,26 @@ class Database {
     return result || null;
   }
 
-  async setVerification(userId, answer, attempts = 0) {
+  async setVerification(userId, answer, attempts = 0, createdAt = Date.now()) {
     await this.d1.prepare(
       'INSERT OR REPLACE INTO verification (user_id, answer, attempts, created_at) VALUES (?, ?, ?, ?)'
-    ).bind(userId.toString(), answer, attempts, Date.now()).run();
+    ).bind(userId.toString(), answer, attempts, createdAt).run();
   }
 
   async deleteVerification(userId) {
     await this.d1.prepare(
       'DELETE FROM verification WHERE user_id = ?'
     ).bind(userId.toString()).run();
+  }
+
+  // 定期清理已过期的临时验证记录（不动白名单、黑名单及历史消息映射）
+  async cleanupExpiredVerificationData() {
+    const now = Date.now();
+    await Promise.all([
+      this.d1.prepare('DELETE FROM verification WHERE created_at <= ?').bind(now - VERIFICATION_TTL * 1000).run(),
+      this.d1.prepare('DELETE FROM verified_users WHERE expiry_time <= ?').bind(now).run(),
+      this.d1.prepare('DELETE FROM verification_cooldowns WHERE cooldown_until <= ?').bind(now).run()
+    ]);
   }
 
   // 验证成功状态
@@ -402,8 +413,24 @@ function apiUrl(methodName, params = null) {
 /**
  * 发送 Telegram 请求
  */
-function requestTelegram(methodName, body, params = null) {
-  return fetch(apiUrl(methodName, params), body).then(r => r.json());
+async function requestTelegram(methodName, body, params = null) {
+  const res = await fetch(apiUrl(methodName, params), body);
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { ok: false, error_code: res.status, description: text };
+  }
+}
+
+/**
+ * HTML 特殊字符转义，避免动态内容含 <&> 时导致 parse_mode: 'HTML' 发送失败
+ */
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
 /**
@@ -540,8 +567,8 @@ async function onMessage(message) {
   const chatId = message.chat.id.toString();
   const text = message.text || '';
 
-  // /start 命令（兼容带参数启动链接）
-  if (text === '/start' || text.startsWith('/start ')) {
+  // /start 命令（兼容带参数启动链接及 @bot 后缀）
+  if (/^\/start(?:@[a-zA-Z0-9_]+)?(?:\s|$)/.test(text)) {
     ensureBotCommands();
 
     if (chatId === ADMIN_UID) {
@@ -552,10 +579,16 @@ async function onMessage(message) {
       });
     }
 
-    const [whitelisted, verified] = await Promise.all([
+    const [whitelisted, blocked, verified] = await Promise.all([
       db.isWhitelisted(chatId),
+      db.isBlocked(chatId),
       db.isVerified(chatId)
     ]);
+
+    // 被永久屏蔽的非白名单用户，发 /start 同样静默忽略
+    if (!whitelisted && blocked) {
+      return;
+    }
 
     if (whitelisted || verified) {
       // ✅ 白名单或已验证用户：不再展示验证引导
@@ -574,66 +607,68 @@ async function onMessage(message) {
     });
   }
 
-  // 管理员命令
+  // 管理员命令与回复
   if (chatId === ADMIN_UID) {
     ensureBotCommands();
 
-    // ✅ 查询访客综合信息
-    if (/^\/info(?:\s+(\d+))?$/.test(text)) {
-      return handleUserInfo(message);
-    }
+    const cmdMatch = text.match(/^\/([a-zA-Z0-9_]+)(?:@[a-zA-Z0-9_]+)?(?:\s+([\s\S]*))?$/);
+    if (cmdMatch) {
+      const cmd = cmdMatch[1].toLowerCase();
+      const arg = (cmdMatch[2] || '').trim();
+      const hasValidUidArg = !arg || /^\d+$/.test(arg);
 
-    // ✅ 重置访客验证状态（使其下次发消息重新触发验证）
-    if (/^\/unverify(?:\s+(\d+))?$/.test(text)) {
-      return handleUnverify(message);
-    }
-
-    // ✅ 广告屏蔽词管理
-    if (/^\/addspam(?:\s+(.+))?$/s.test(text)) {
-      return handleAddSpamKeyword(message);
-    }
-
-    if (/^\/delspam(?:\s+(.+))?$/s.test(text)) {
-      return handleRemoveSpamKeyword(message);
-    }
-
-    if (/^\/listspam$/.test(text)) {
-      return handleListSpamKeywords();
-    }
-
-    // ✅ 添加到白名单
-    if (/^\/addwhite(?:\s+(\d+))?$/.test(text)) {
-      return handleAddWhitelist(message);
-    }
-    
-    // ✅ 从白名单移除
-    if (/^\/removewhite(?:\s+(\d+))?$/.test(text)) {
-      return handleRemoveWhitelist(message);
-    }
-    
-    // ✅ 检查白名单状态
-    if (/^\/checkwhite(?:\s+(\d+))?$/.test(text)) {
-      return handleCheckWhitelist(message);
-    }
-    
-    // ✅ 列出所有白名单
-    if (/^\/listwhite$/.test(text)) {
-      return handleListWhitelist(message);
-    }
-
-    // ✅ 解除屏蔽：支持直接带 UID（不需要回复消息），也可回复转发的消息
-    if (/^\/unblock(?:\s+(\d+))?$/.test(text)) {
-      return handleUnBlock(message);
-    }
-
-    // ✅ 屏蔽用户：支持直接带 UID，也可回复转发的消息
-    if (/^\/block(?:\s+(\d+))?$/.test(text)) {
-      return handleBlock(message);
-    }
-
-    // ✅ 检查屏蔽状态：支持直接带 UID，也可回复转发的消息
-    if (/^\/checkblock(?:\s+(\d+))?$/.test(text)) {
-      return checkBlock(message);
+      switch (cmd) {
+        case 'info':
+          return hasValidUidArg
+            ? handleUserInfo(message)
+            : sendMessage({ chat_id: ADMIN_UID, text: '❌ 用法: /info <数字UID> 或回复一条转发的消息' });
+        case 'unverify':
+          return hasValidUidArg
+            ? handleUnverify(message)
+            : sendMessage({ chat_id: ADMIN_UID, text: '❌ 用法: /unverify <数字UID> 或回复一条转发的消息' });
+        case 'addwhite':
+          return hasValidUidArg
+            ? handleAddWhitelist(message)
+            : sendMessage({ chat_id: ADMIN_UID, text: '❌ 用法: /addwhite <数字UID> 或回复一条转发的消息' });
+        case 'removewhite':
+          return hasValidUidArg
+            ? handleRemoveWhitelist(message)
+            : sendMessage({ chat_id: ADMIN_UID, text: '❌ 用法: /removewhite <数字UID> 或回复一条转发的消息' });
+        case 'checkwhite':
+          return hasValidUidArg
+            ? handleCheckWhitelist(message)
+            : sendMessage({ chat_id: ADMIN_UID, text: '❌ 用法: /checkwhite <数字UID> 或回复一条转发的消息' });
+        case 'listwhite':
+          return !arg
+            ? handleListWhitelist(message)
+            : sendMessage({ chat_id: ADMIN_UID, text: '❌ 用法: /listwhite（无需参数）' });
+        case 'unblock':
+          return hasValidUidArg
+            ? handleUnBlock(message)
+            : sendMessage({ chat_id: ADMIN_UID, text: '❌ 用法: /unblock <数字UID> 或回复一条转发的消息' });
+        case 'block':
+          return hasValidUidArg
+            ? handleBlock(message)
+            : sendMessage({ chat_id: ADMIN_UID, text: '❌ 用法: /block <数字UID> 或回复一条转发的消息' });
+        case 'checkblock':
+          return hasValidUidArg
+            ? checkBlock(message)
+            : sendMessage({ chat_id: ADMIN_UID, text: '❌ 用法: /checkblock <数字UID> 或回复一条转发的消息' });
+        case 'addspam':
+          return handleAddSpamKeyword(message);
+        case 'delspam':
+          return handleRemoveSpamKeyword(message);
+        case 'listspam':
+          return !arg
+            ? handleListSpamKeywords()
+            : sendMessage({ chat_id: ADMIN_UID, text: '❌ 用法: /listspam（无需参数）' });
+        default:
+          // 防止管理员输错斜杠命令后被当成普通回复转发给访客
+          return sendMessage({
+            chat_id: ADMIN_UID,
+            text: `⚠️ 未识别的指令 /${cmd}（已拦截，未转发给访客）。\n发送 /start 或点击输入框左侧 "/" 查看可用指令。`
+          });
+      }
     }
 
     if (!message?.reply_to_message?.chat) {
@@ -684,9 +719,9 @@ async function onMessage(message) {
  * 从消息或命令参数中提取目标 UID
  */
 async function getTargetUserId(message) {
-  // 优先从命令参数中获取
+  // 优先从命令参数中获取（兼容 /cmd@bot 123456 格式）
   const text = message.text || '';
-  const match = text.match(/\/\w+\s+(\d+)/);
+  const match = text.match(/^\/[a-zA-Z0-9_]+(?:@[a-zA-Z0-9_]+)?\s+(\d+)$/);
   if (match) {
     return match[1];
   }
@@ -785,7 +820,7 @@ async function handleUnverify(message) {
  * 添加自定义广告屏蔽词
  */
 async function handleAddSpamKeyword(message) {
-  const match = (message.text || '').match(/^\/addspam\s+(.+)$/s);
+  const match = (message.text || '').match(/^\/addspam(?:@[a-zA-Z0-9_]+)?\s+(.+)$/s);
   const keyword = match ? match[1].trim() : '';
 
   if (!keyword) {
@@ -825,7 +860,7 @@ async function handleAddSpamKeyword(message) {
  * 删除自定义广告屏蔽词
  */
 async function handleRemoveSpamKeyword(message) {
-  const match = (message.text || '').match(/^\/delspam\s+(.+)$/s);
+  const match = (message.text || '').match(/^\/delspam(?:@[a-zA-Z0-9_]+)?\s+(.+)$/s);
   const keyword = match ? match[1].trim() : '';
 
   if (!keyword) {
@@ -861,8 +896,10 @@ async function handleRemoveSpamKeyword(message) {
  */
 async function handleListSpamKeywords() {
   const customKeywords = await db.getCustomSpamKeywords();
-  const builtInText = DEFAULT_SPAM_KEYWORDS.join('、');
-  const customText = customKeywords.length > 0 ? customKeywords.join('\n') : '（暂无自定义词，可用 /addspam 添加）';
+  const builtInText = DEFAULT_SPAM_KEYWORDS.map(escapeHtml).join('、');
+  const customText = customKeywords.length > 0
+    ? customKeywords.map(escapeHtml).join('\n')
+    : '（暂无自定义词，可用 /addspam 添加）';
 
   return sendMessage({
     chat_id: ADMIN_UID,
@@ -872,7 +909,7 @@ async function handleListSpamKeywords() {
 }
 
 /**
- * 提取消息中的可见文本、配文及隐藏链接文本，用于广告特征检测
+ * 提取消息中的可见文本、配文、隐藏链接及转发来源信息，用于广告特征检测
  */
 function extractMessageSearchText(message) {
   const parts = [];
@@ -885,7 +922,21 @@ function extractMessageSearchText(message) {
   ];
   for (const entity of allEntities) {
     if (entity.url) parts.push(entity.url);
+    if (entity.user?.username) parts.push(`@${entity.user.username}`);
   }
+
+  if (message.link_preview_options?.url) {
+    parts.push(message.link_preview_options.url);
+  }
+
+  if (message.forward_from_chat?.title) parts.push(message.forward_from_chat.title);
+  if (message.forward_from_chat?.username) parts.push(`@${message.forward_from_chat.username}`);
+  if (message.forward_from?.username) parts.push(`@${message.forward_from.username}`);
+
+  if (message.forward_origin?.chat?.title) parts.push(message.forward_origin.chat.title);
+  if (message.forward_origin?.chat?.username) parts.push(`@${message.forward_origin.chat.username}`);
+  if (message.forward_origin?.sender_user?.username) parts.push(`@${message.forward_origin.sender_user.username}`);
+  if (message.forward_origin?.sender_user_name) parts.push(message.forward_origin.sender_user_name);
 
   const rows = message.reply_markup?.inline_keyboard || [];
   for (const row of rows) {
@@ -895,25 +946,69 @@ function extractMessageSearchText(message) {
     }
   }
 
-  return parts.join('\n').toLowerCase();
+  // 剔除零宽字符与不可见分隔符，防止插隐形字符绕过
+  return parts.join('\n').replace(/[\u200B-\u200D\uFEFF\u00AD\u2060]/g, '').toLowerCase();
 }
 
 /**
- * 检查消息是否命中广告屏蔽词
+ * 检查消息是否命中广告屏蔽词（支持防插空格拆字匹配）
  */
-async function matchSpamKeyword(message) {
+function matchSpamKeywordFromList(message, customKeywords) {
   const content = extractMessageSearchText(message);
   if (!content) return null;
 
-  const customKeywords = await db.getCustomSpamKeywords();
+  const compactContent = content.replace(/\s+/g, '');
   const allKeywords = [...DEFAULT_SPAM_KEYWORDS, ...customKeywords];
   for (const kw of allKeywords) {
-    const normalized = String(kw).trim().toLowerCase();
-    if (normalized && content.includes(normalized)) {
+    const normKw = String(kw).replace(/[\u200B-\u200D\uFEFF\u00AD\u2060]/g, '').trim().toLowerCase();
+    if (!normKw) continue;
+    if (content.includes(normKw)) {
+      return kw;
+    }
+    const compactKw = normKw.replace(/\s+/g, '');
+    const hasCjk = /[\u4e00-\u9fff]/.test(compactKw);
+    if ((hasCjk ? compactKw.length >= 2 : compactKw.length >= 5) && compactContent.includes(compactKw)) {
       return kw;
     }
   }
   return null;
+}
+
+/**
+ * 解析/编码验证载荷（兼容旧版纯数字与 "answer|msgId" 格式）
+ */
+function parseVerificationPayload(raw) {
+  if (!raw) {
+    return { answer: '', pendingMsgId: null, challengeMsgId: null, remindedAt: 0 };
+  }
+  const str = String(raw);
+  if (str.startsWith('{')) {
+    try {
+      const obj = JSON.parse(str);
+      return {
+        answer: obj.answer ? String(obj.answer) : '',
+        pendingMsgId: obj.pendingMsgId || null,
+        challengeMsgId: obj.challengeMsgId || null,
+        remindedAt: Number(obj.remindedAt) || 0
+      };
+    } catch {}
+  }
+  const [answer, pendingMsgId] = str.split('|');
+  return {
+    answer: answer || '',
+    pendingMsgId: pendingMsgId || null,
+    challengeMsgId: null,
+    remindedAt: 0
+  };
+}
+
+function serializeVerificationPayload(payload) {
+  return JSON.stringify({
+    answer: String(payload.answer || ''),
+    pendingMsgId: payload.pendingMsgId || null,
+    challengeMsgId: payload.challengeMsgId || null,
+    remindedAt: Number(payload.remindedAt) || 0
+  });
 }
 
 /**
@@ -1016,32 +1111,69 @@ async function onCallbackQuery(callbackQuery) {
 
     const userAnswer = data.replace(/^verify_/, '');
 
-    // 从数据库读取当前验证题的正确答案（答案不暴露在按钮数据里）
-    const verState = await db.getVerificationState(chatId);
+    // 先并行检查白名单、永久屏蔽与当前验证状态，阻止被拉黑用户通过旧按钮重新激活
+    const [whitelisted, blocked, verState] = await Promise.all([
+      db.isWhitelisted(chatId),
+      db.isBlocked(chatId),
+      db.getVerificationState(chatId)
+    ]);
+
+    if (!whitelisted && blocked) {
+      await requestTelegram('answerCallbackQuery', makeReqBody({
+        callback_query_id: callbackQuery.id
+      }));
+      return;
+    }
+
     if (!verState) {
+      const alreadyVerified = whitelisted || await db.isVerified(chatId);
       await requestTelegram('answerCallbackQuery', makeReqBody({
         callback_query_id: callbackQuery.id,
-        text: '⏳ 验证题已过期，请重新发一条消息获取新题',
+        text: alreadyVerified
+          ? '✅ 你已通过验证，直接发送消息即可～'
+          : '⏳ 验证题已过期，请重新发一条消息获取新题',
+        show_alert: !alreadyVerified
+      }));
+      return;
+    }
+
+    const verPayload = parseVerificationPayload(verState.answer);
+
+    // 校验点击的是不是当前最新一条验证消息，防止翻历史旧题串题
+    if (verPayload.challengeMsgId && Number(verPayload.challengeMsgId) !== Number(messageId)) {
+      await requestTelegram('answerCallbackQuery', makeReqBody({
+        callback_query_id: callbackQuery.id,
+        text: '⏳ 这道验证题已失效，请前往最新一条验证消息作答',
         show_alert: true
       }));
       return;
     }
 
-    const [expectedAnswer, pendingMsgId] = String(verState.answer).split('|');
+    const expectedAnswer = verPayload.answer;
+    const pendingMsgId = verPayload.pendingMsgId;
 
     if (userAnswer === expectedAnswer) {
-      await db.setVerified(chatId, VERIFIED_TTL);
-      await db.deleteVerification(chatId);
+      await Promise.all([
+        db.setVerified(chatId, VERIFIED_TTL),
+        db.deleteVerification(chatId),
+        requestTelegram('answerCallbackQuery', makeReqBody({
+          callback_query_id: callbackQuery.id,
+          text: '✅ 验证成功'
+        }))
+      ]);
 
       // 如果有触发验证时的首条待转发消息，验证通过后自动补发给管理员
       let forwardedFirstMsg = false;
       if (pendingMsgId) {
         if (await isFraud(chatId)) {
-          await db.blockUser(chatId);
-          await sendMessage({
-            chat_id: ADMIN_UID,
-            text: `⚠️ 检测到诈骗人员，已自动屏蔽\nUID: ${chatId}`
-          });
+          await Promise.all([
+            db.blockUser(chatId),
+            db.deleteVerified(chatId),
+            sendMessage({
+              chat_id: ADMIN_UID,
+              text: `⚠️ 检测到诈骗人员，已自动屏蔽\nUID: ${chatId}`
+            })
+          ]);
         } else {
           const forwardReq = await forwardMessage({
             chat_id: ADMIN_UID,
@@ -1064,24 +1196,35 @@ async function onCallbackQuery(callbackQuery) {
           : '🎉🎊✨ 验证成功！你现在可以正常和我对话啦～',
         reply_markup: undefined
       }));
+
+      // 仅按小概率清理已过期的临时验证记录，不影响黑名单/白名单/历史消息映射
+      if (Math.random() < 0.1) {
+        await db.cleanupExpiredVerificationData().catch(err => console.error('清理过期验证记录失败:', err));
+      }
     } else {
       // 记录尝试次数
       const attempts = (verState.attempts || 0) + 1;
       
       if (attempts >= MAX_VERIFY_ATTEMPTS) {
         // ✅ 答错次数超标：进入 2 分钟冷却，而非永久屏蔽；冷却结束后可重新验证
-        await db.setCooldown(chatId, Date.now() + BLOCK_COOLDOWN_MS);
-        await db.deleteVerification(chatId);
-        
-        await requestTelegram('editMessageText', makeReqBody({
-          chat_id: chatId,
-          message_id: messageId,
-          text: '🚫🔥 验证失败次数过多，请 2 分钟后再试～',
-          reply_markup: undefined
-        }));
+        await Promise.all([
+          db.setCooldown(chatId, Date.now() + BLOCK_COOLDOWN_MS),
+          db.deleteVerification(chatId),
+          requestTelegram('answerCallbackQuery', makeReqBody({
+            callback_query_id: callbackQuery.id,
+            text: '🚫 验证失败次数过多，请 2 分钟后再试',
+            show_alert: true
+          })),
+          requestTelegram('editMessageText', makeReqBody({
+            chat_id: chatId,
+            message_id: messageId,
+            text: '🚫🔥 验证失败次数过多，请 2 分钟后再试～',
+            reply_markup: undefined
+          }))
+        ]);
       } else {
-        // ✅ 答错后不保留旧题，原地换一道新题（只保留最新）；尝试次数与待转发首条消息继续保留
-        await sendVerification(chatId, attempts, messageId, pendingMsgId);
+        // ✅ 答错后不保留旧题，原地换一道新题（只保留最新）；尝试次数、待转发首条消息与原题目有效期继续保留
+        await sendVerification(chatId, attempts, messageId, pendingMsgId, verPayload.remindedAt, verState.created_at);
         await requestTelegram('answerCallbackQuery', makeReqBody({
           callback_query_id: callbackQuery.id,
           text: `❌ 回答错误 (${attempts}/${MAX_VERIFY_ATTEMPTS})，请重新作答`,
@@ -1117,18 +1260,22 @@ async function handleGuestMessage(message) {
   try {
     const chatId = message.chat.id.toString();
 
+    // 并行查询白名单、屏蔽状态及自定义广告屏蔽词，减少串行等待延迟
+    const [whitelisted, isblocked, customSpamKeywords] = await Promise.all([
+      db.isWhitelisted(chatId),
+      db.isBlocked(chatId),
+      db.getCustomSpamKeywords()
+    ]);
+
     // ✅ 白名单用户直接跳过验证和屏蔽检查
-    const whitelisted = await db.isWhitelisted(chatId);
-    
     if (whitelisted) {
-      // 白名单用户直接转发消息
       const forwardReq = await forwardMessage({
         chat_id: ADMIN_UID,
         from_chat_id: message.chat.id,
         message_id: message.message_id
       });
       
-      if (forwardReq.ok) {
+      if (forwardReq && forwardReq.ok) {
         await db.setMessageMap('msg-map-' + forwardReq.result.message_id, chatId);
         return handleNotify(message, chatId);
       }
@@ -1136,25 +1283,29 @@ async function handleGuestMessage(message) {
     }
 
     // 检查是否被屏蔽（永久）：静默忽略，防止被屏蔽者刷屏消耗机器人额度
-    const isblocked = await db.isBlocked(chatId);
     if (isblocked) {
       return;
     }
 
     // 广告关键词/隐藏链接拦截：命中后直接静默丢弃并自动永久拉黑该账号，不打扰管理员
-    const hitSpamKeyword = await matchSpamKeyword(message);
+    const hitSpamKeyword = matchSpamKeywordFromList(message, customSpamKeywords);
     if (hitSpamKeyword) {
       console.log(`已自动拦截并屏蔽广告账号 ${chatId}, 命中关键词: ${hitSpamKeyword}`);
       await Promise.all([
         db.blockUser(chatId),
         db.deleteVerification(chatId),
+        db.deleteVerified(chatId),
         db.deleteCooldown(chatId)
       ]);
       return;
     }
 
-    // 检查是否处于验证冷却期（答错3次后 2 分钟内）
-    const cooldownRemaining = await db.getCooldownRemaining(chatId);
+    // 并行检查冷却期与已验证状态
+    const [cooldownRemaining, verified] = await Promise.all([
+      db.getCooldownRemaining(chatId),
+      db.isVerified(chatId)
+    ]);
+
     if (cooldownRemaining > 0) {
       const secLeft = Math.ceil(cooldownRemaining / 1000);
       return sendMessage({
@@ -1163,8 +1314,6 @@ async function handleGuestMessage(message) {
       });
     }
 
-    // 检查是否已验证
-    const verified = await db.isVerified(chatId);
     if (!verified) {
       const verState = await db.getVerificationState(chatId);
 
@@ -1178,6 +1327,18 @@ async function handleGuestMessage(message) {
         }
         return sendVerification(chatId, 0, null, message.message_id);
       } else {
+        // 节流提示：15 秒内连发多图（相册）或连发消息时只提示一次，避免刷屏
+        const verPayload = parseVerificationPayload(verState.answer);
+        if (Date.now() - verPayload.remindedAt < VERIFY_REMIND_COOLDOWN_MS) {
+          return;
+        }
+        verPayload.remindedAt = Date.now();
+        await db.setVerification(
+          chatId,
+          serializeVerificationPayload(verPayload),
+          verState.attempts || 0,
+          verState.created_at
+        );
         return sendMessage({
           chat_id: chatId,
           text: '⏳ 你已有一道未完成的验证题，请在最近的验证消息里选择答案作答～'
@@ -1187,7 +1348,11 @@ async function handleGuestMessage(message) {
 
     // 诈骗检查：检测到诈骗人员后自动加入永久屏蔽并通知管理员一次，避免重复报警刷屏
     if (await isFraud(chatId)) {
-      await db.blockUser(chatId);
+      await Promise.all([
+        db.blockUser(chatId),
+        db.deleteVerified(chatId),
+        db.deleteVerification(chatId)
+      ]);
       return sendMessage({
         chat_id: ADMIN_UID,
         text: `⚠️ 检测到诈骗人员，已自动屏蔽\nUID: ${chatId}`
@@ -1201,9 +1366,11 @@ async function handleGuestMessage(message) {
       message_id: message.message_id
     });
 
-    if (forwardReq.ok) {
+    if (forwardReq && forwardReq.ok) {
       await db.setMessageMap('msg-map-' + forwardReq.result.message_id, chatId);
       return handleNotify(message, chatId);
+    } else {
+      console.error('转发访客消息失败:', forwardReq);
     }
   } catch (err) {
     console.error('处理客户消息错误:', err);
@@ -1211,17 +1378,17 @@ async function handleGuestMessage(message) {
 }
 
 /**
- * 生成出一道新验证题并发送（含保存答案、尝试次数及触发验证的首条消息 ID）
- * @param chatId 用户 chat_id
- * @param attempts 本次验证已累计的尝试次数（首次为 0，答错换题时保留累计值）
- * @param editMessageId 若传入则原地编辑该消息为新题
- * @param pendingMessageId 触发验证的首条消息 ID，验证成功后自动补发
+ * 生成出一道新验证题并发送（含保存答案、尝试次数、题目消息 ID 及触发验证的首条消息 ID）
  */
-async function sendVerification(chatId, attempts, editMessageId = null, pendingMessageId = null) {
+async function sendVerification(
+  chatId,
+  attempts,
+  editMessageId = null,
+  pendingMessageId = null,
+  remindedAt = Date.now(),
+  createdAt = Date.now()
+) {
   const { question, answer } = generateMathProblem();
-  const storedAnswer = pendingMessageId ? `${answer}|${pendingMessageId}` : answer;
-  await db.setVerification(chatId, storedAnswer, attempts);
-
   const options = generateOptions(parseInt(answer));
   const formattedOptions = options.map(opt => String(opt).padStart(2, '0'));
 
@@ -1246,6 +1413,14 @@ async function sendVerification(chatId, attempts, editMessageId = null, pendingM
 
   if (editMessageId) {
     // 答错换题：原地把旧题改写成新题，始终保持只有一条最新题目
+    const payload = serializeVerificationPayload({
+      answer,
+      pendingMsgId: pendingMessageId,
+      challengeMsgId: editMessageId,
+      remindedAt
+    });
+    await db.setVerification(chatId, payload, attempts, createdAt);
+
     return requestTelegram('editMessageText', makeReqBody({
       chat_id: chatId,
       message_id: editMessageId,
@@ -1255,12 +1430,25 @@ async function sendVerification(chatId, attempts, editMessageId = null, pendingM
     }));
   }
 
-  return sendMessage({
+  const sentRes = await sendMessage({
     chat_id: chatId,
     text: text,
     parse_mode: 'HTML',
     reply_markup: keyboard
   });
+
+  if (sentRes && sentRes.ok) {
+    const payload = serializeVerificationPayload({
+      answer,
+      pendingMsgId: pendingMessageId,
+      challengeMsgId: sentRes.result?.message_id || null,
+      remindedAt
+    });
+    await db.setVerification(chatId, payload, attempts, createdAt);
+  } else {
+    console.error('发送验证题失败:', sentRes);
+  }
+  return sentRes;
 }
 
 /**
@@ -1330,7 +1518,12 @@ async function handleBlock(message) {
       });
     }
 
-    await db.blockUser(guestChatId);
+    await Promise.all([
+      db.blockUser(guestChatId),
+      db.deleteVerification(guestChatId),
+      db.deleteVerified(guestChatId),
+      db.deleteCooldown(guestChatId)
+    ]);
     return sendMessage({
       chat_id: ADMIN_UID,
       text: `UID: ${guestChatId} 屏蔽成功`
